@@ -1,0 +1,92 @@
+import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
+import { readFileSync } from 'fs';
+import { doc, setDoc, getDoc, updateDoc, deleteDoc, collection, getDocs, query, where } from 'firebase/firestore';
+const env = await initializeTestEnvironment({ projectId: 'nibras-test', firestore: { rules: readFileSync('firestore.rules', 'utf8'), host: '127.0.0.1', port: 8181 } });
+let pass = 0, fail = 0;
+const T = async (name, p, expectOk = true) => { try { await (expectOk ? assertSucceeds(p) : assertFails(p)); pass++; console.log('PASS', name); } catch (e) { fail++; console.log('FAIL', name, String(e.message).slice(0, 120)); } };
+const now = Date.now();
+await env.withSecurityRulesDisabled(async c => {
+  const d = c.firestore();
+  await setDoc(doc(d, 'users/admin1'), { id: 'admin1', role: 'admin', name: 'A', status: 'active' });
+  await setDoc(doc(d, 'users/t1'), { id: 't1', role: 'teacher', name: 'T', status: 'active', subjectIds: ['sub1'] });
+  await setDoc(doc(d, 'users/t2'), { id: 't2', role: 'teacher', name: 'T2', status: 'active', subjectIds: ['sub2'] });
+  await setDoc(doc(d, 'users/tp'), { id: 'tp', role: 'teacher', name: 'TP', status: 'pending', subjectIds: ['sub1'] });
+  await setDoc(doc(d, 'users/s1'), { id: 's1', role: 'student', name: 'S1', status: 'active', gradeId: 'g1', code: '111111' });
+  await setDoc(doc(d, 'users/s2'), { id: 's2', role: 'student', name: 'S2', status: 'active', gradeId: 'g2', code: '222222' });
+  await setDoc(doc(d, 'users/p1'), { id: 'p1', role: 'parent', name: 'P', status: 'active', childIds: ['s1'], linkCode: '111111' });
+  await setDoc(doc(d, 'codes/111111'), { uid: 's1', gradeId: 'g1' });
+  await setDoc(doc(d, 'grades/g1'), { id: 'g1', name: 'G1' }); await setDoc(doc(d, 'grades/g2'), { id: 'g2', name: 'G2' });
+  await setDoc(doc(d, 'subjects/sub1'), { id: 'sub1', gradeId: 'g1' });
+  await setDoc(doc(d, 'questions/q1'), { id: 'q1', teacherId: 't1', subjectId: 'sub1', gradeId: 'g1', type: 'tf', answer: 'true', points: 1, text: 'x' });
+  await setDoc(doc(d, 'exams/e1'), { id: 'e1', teacherId: 't1', subjectId: 'sub1', gradeId: 'g1', questionIds: ['q1'], duration: 20, start: now - 1000, end: now + 3600000 });
+  await setDoc(doc(d, 'exams/e2'), { id: 'e2', teacherId: 't1', subjectId: 'sub1', gradeId: 'g1', questionIds: ['q1'], duration: 20, start: now + 3600000, end: now + 7200000 });
+  await setDoc(doc(d, 'attempts/a1'), { id: 'a1', examId: 'e1', studentId: 's1', teacherId: 't1', status: 'submitted', startedAt: now - 5000, answers: {}, scores: {}, total: 0, max: 1 });
+  await setDoc(doc(d, 'notifs/n1'), { id: 'n1', userId: 's1', text: 'hi', ts: 1, read: false });
+});
+const as = (uid) => env.authenticatedContext(uid).firestore();
+const anon = env.unauthenticatedContext().firestore();
+
+await T('anon reads grades', getDoc(doc(anon, 'grades/g1')));
+await T('anon cannot read users', getDoc(doc(anon, 'users/s1')), false);
+await T('anon cannot write grades', setDoc(doc(anon, 'grades/gx'), { name: 'x' }), false);
+await T('admin writes grades', setDoc(doc(as('admin1'), 'grades/g3'), { id: 'g3', name: 'x' }));
+await T('student cannot write grades', setDoc(doc(as('s1'), 'grades/g4'), { id: 'g4' }), false);
+// registration
+await T('new student registers (code then user)', (async () => { const d = as('ns'); await setDoc(doc(d, 'codes/333333'), { uid: 'ns', gradeId: 'g1' }); await setDoc(doc(d, 'users/ns'), { id: 'ns', role: 'student', name: 'N', email: 'n@x', status: 'active', gradeId: 'g1', code: '333333' }); })());
+await T('cannot register as admin', setDoc(doc(as('bad1'), 'users/bad1'), { id: 'bad1', role: 'admin', name: 'B', status: 'active' }), false);
+await T('cannot self-activate teacher', setDoc(doc(as('bt'), 'users/bt'), { id: 'bt', role: 'teacher', name: 'B', status: 'active', subjectIds: [] }), false);
+await T('teacher registers pending', setDoc(doc(as('nt'), 'users/nt'), { id: 'nt', role: 'teacher', name: 'B', email: 'a@b', status: 'pending', subjectIds: ['sub1'] }));
+await T('cannot steal another uid code', setDoc(doc(as('evil'), 'codes/444444'), { uid: 's1', gradeId: 'g1' }), false);
+await T('cannot overwrite existing code', setDoc(doc(as('evil'), 'codes/111111'), { uid: 'evil', gradeId: 'g1' }), false);
+await T('parent registers with real code', (async () => { await setDoc(doc(as('np'), 'users/np'), { id: 'np', role: 'parent', name: 'P', email: 'p@x', status: 'active', childIds: ['s1'], linkCode: '111111' }); })());
+await T('parent cannot link child without matching code', setDoc(doc(as('np2'), 'users/np2'), { id: 'np2', role: 'parent', name: 'P', status: 'active', childIds: ['s2'], linkCode: '111111' }), false);
+// users
+await T('student reads own user', getDoc(doc(as('s1'), 'users/s1')));
+await T('student cannot read other user', getDoc(doc(as('s1'), 'users/s2')), false);
+await T('teacher lists students', getDocs(query(collection(as('t1'), 'users'), where('role', '==', 'student'))));
+await T('teacher cannot list all users', getDocs(collection(as('t1'), 'users')), false);
+await T('admin lists users', getDocs(collection(as('admin1'), 'users')));
+await T('admin approves teacher', updateDoc(doc(as('admin1'), 'users/tp'), { status: 'active' }));
+await T('admin cannot change role', updateDoc(doc(as('admin1'), 'users/s1'), { role: 'admin' }), false);
+await T('student cannot change own role', updateDoc(doc(as('s1'), 'users/s1'), { role: 'admin' }), false);
+await T('student cannot change grade', updateDoc(doc(as('s1'), 'users/s1'), { gradeId: 'g2' }), false);
+await T('parent reads linked child', getDoc(doc(as('p1'), 'users/s1')));
+await T('parent cannot read unlinked child', getDoc(doc(as('p1'), 'users/s2')), false);
+await T('pending teacher cannot create question', setDoc(doc(as('tp0'), 'questions/qx'), { id: 'qx' }), false);
+// content
+await T('teacher creates question for own subject', setDoc(doc(as('t1'), 'questions/q2'), { id: 'q2', teacherId: 't1', subjectId: 'sub1', gradeId: 'g1', type: 'tf', answer: 'true', points: 1, text: 'y' }));
+await T('teacher cannot create for foreign subject', setDoc(doc(as('t2'), 'questions/q3'), { id: 'q3', teacherId: 't2', subjectId: 'sub1', gradeId: 'g1' }), false);
+await T('teacher cannot impersonate teacherId', setDoc(doc(as('t2'), 'questions/q4'), { id: 'q4', teacherId: 't1', subjectId: 'sub2', gradeId: 'g1' }), false);
+await T('student cannot create question', setDoc(doc(as('s1'), 'questions/q5'), { id: 'q5', teacherId: 's1', subjectId: 'sub1' }), false);
+await T('student reads own grade questions', getDocs(query(collection(as('s1'), 'questions'), where('gradeId', '==', 'g1'))));
+await T('student cannot read other grade questions', getDocs(query(collection(as('s2'), 'questions'), where('gradeId', '==', 'g1'))), false);
+await T('teacher cannot delete other teacher question', deleteDoc(doc(as('t2'), 'questions/q1')), false);
+// attempts
+await T('student starts open exam', setDoc(doc(as('s1'), 'attempts/a2'), { id: 'a2', examId: 'e1', studentId: 's1', teacherId: 't1', status: 'inprogress', startedAt: now, answers: {}, scores: {} }));
+await T('student cannot start future exam', setDoc(doc(as('s1'), 'attempts/a3'), { id: 'a3', examId: 'e2', studentId: 's1', teacherId: 't1', status: 'inprogress', startedAt: now, answers: {} }), false);
+await T('student of other grade cannot start', setDoc(doc(as('s2'), 'attempts/a4'), { id: 'a4', examId: 'e1', studentId: 's2', teacherId: 't1', status: 'inprogress', startedAt: now, answers: {} }), false);
+await T('student cannot start as someone else', setDoc(doc(as('s1'), 'attempts/a5'), { id: 'a5', examId: 'e1', studentId: 's2', teacherId: 't1', status: 'inprogress', startedAt: now }), false);
+await T('student saves answers in progress', updateDoc(doc(as('s1'), 'attempts/a2'), { answers: { q1: 'true' } }));
+await T('student submits', updateDoc(doc(as('s1'), 'attempts/a2'), { status: 'graded', total: 1, max: 1, submittedAt: now }));
+await T('student cannot edit after submit', updateDoc(doc(as('s1'), 'attempts/a2'), { total: 99 }), false);
+await T('student cannot edit graded-by-teacher attempt', updateDoc(doc(as('s1'), 'attempts/a1'), { total: 1 }), false);
+await T('teacher grades own exam attempt', updateDoc(doc(as('t1'), 'attempts/a1'), { scores: { q1: 1 }, total: 1, status: 'graded', essayDone: true }));
+await T('other teacher cannot grade', updateDoc(doc(as('t2'), 'attempts/a1'), { total: 5 }), false);
+await T('parent reads child attempts', getDocs(query(collection(as('p1'), 'attempts'), where('studentId', '==', 's1'))));
+await T('parent cannot read other child attempts', getDocs(query(collection(as('p1'), 'attempts'), where('studentId', '==', 's2'))), false);
+await T('student reads other student attempt blocked', getDoc(doc(as('s2'), 'attempts/a1')), false);
+// notifs
+await T('user reads own notif', getDoc(doc(as('s1'), 'notifs/n1')));
+await T('user cannot read others notif', getDoc(doc(as('s2'), 'notifs/n1')), false);
+await T('teacher notifies student', setDoc(doc(as('t1'), 'notifs/n2'), { id: 'n2', userId: 's1', text: 'exam', ts: 2, read: false }));
+await T('owner marks read', updateDoc(doc(as('s1'), 'notifs/n1'), { read: true }));
+await T('owner cannot rewrite text', updateDoc(doc(as('s1'), 'notifs/n1'), { text: 'x' }), false);
+// misc
+await T('card progress own', setDoc(doc(as('s1'), 'cardProg/s1_c1'), { id: 's1_c1', studentId: 's1', box: 1, due: 1 }));
+await T('card progress list own', getDocs(query(collection(as('s1'), 'cardProg'), where('studentId', '==', 's1'))));
+await T('card progress list other', getDocs(query(collection(as('s2'), 'cardProg'), where('studentId', '==', 's1'))), false);
+await T('card progress foreign', setDoc(doc(as('s2'), 'cardProg/s1_c2'), { id: 's1_c2', studentId: 's2', box: 1 }), false);
+await T('parent links second child via code', (async () => { await env.withSecurityRulesDisabled(async c => setDoc(doc(c.firestore(), 'codes/222222'), { uid: 's2', gradeId: 'g2' })); await updateDoc(doc(as('p1'), 'users/p1'), { childIds: ['s1', 's2'], linkCode: '222222' }); })());
+await T('parent cannot link with wrong code', updateDoc(doc(as('np'), 'users/np'), { childIds: ['s1', 's2'], linkCode: '111111' }), false);
+console.log(`\n${pass} passed, ${fail} failed`);
+await env.cleanup(); process.exit(fail ? 1 : 0);
