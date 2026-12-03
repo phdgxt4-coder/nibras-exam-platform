@@ -1,0 +1,127 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function authed() { return request.auth != null; }
+    function userPath(u) { return /databases/$(database)/documents/users/$(u); }
+    function meOk() { return authed() && exists(userPath(request.auth.uid)) && get(userPath(request.auth.uid)).data.status == 'active'; }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    function role(r) { return meOk() && me().role == r; }
+    function isAdmin() { return role('admin'); }
+    function teaches(s) { return role('teacher') && s in me().subjectIds; }
+    function codeDoc(c) { return get(/databases/$(database)/documents/codes/$(c)).data; }
+    function examOf(id) { return get(/databases/$(database)/documents/exams/$(id)).data; }
+
+    match /users/{uid} {
+      allow get: if authed() && (request.auth.uid == uid || isAdmin()
+        || (role('teacher') && resource.data.role == 'student')
+        || (role('parent') && uid in me().childIds));
+      allow list: if isAdmin() || (role('teacher') && resource.data.role == 'student');
+      allow create: if authed() && request.auth.uid == uid
+        && request.resource.data.id == uid
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() < 80
+        && request.resource.data.role in ['student', 'parent', 'teacher']
+        && request.resource.data.status == (request.resource.data.role == 'teacher' ? 'pending' : 'active')
+        && (
+          (request.resource.data.role == 'student'
+            && request.resource.data.keys().hasOnly(['id', 'role', 'name', 'email', 'status', 'gradeId', 'code'])
+            && codeDoc(request.resource.data.code).uid == uid
+            && codeDoc(request.resource.data.code).gradeId == request.resource.data.gradeId
+            && exists(/databases/$(database)/documents/grades/$(request.resource.data.gradeId)))
+          || (request.resource.data.role == 'parent'
+            && request.resource.data.keys().hasOnly(['id', 'role', 'name', 'email', 'status', 'childIds', 'linkCode'])
+            && request.resource.data.childIds.size() == 1
+            && codeDoc(request.resource.data.linkCode).uid == request.resource.data.childIds[0])
+          || (request.resource.data.role == 'teacher'
+            && request.resource.data.keys().hasOnly(['id', 'role', 'name', 'email', 'status', 'subjectIds'])
+            && request.resource.data.subjectIds is list && request.resource.data.subjectIds.size() <= 30)
+        );
+      allow update: if (isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+        || (role('parent') && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['childIds', 'linkCode'])
+            && request.resource.data.childIds.size() <= 10
+            && codeDoc(request.resource.data.linkCode).uid == request.resource.data.childIds[request.resource.data.childIds.size() - 1]);
+      allow delete: if isAdmin();
+    }
+
+    match /codes/{code} {
+      allow get: if authed();
+      allow create: if authed() && request.resource.data.keys().hasOnly(['uid', 'gradeId'])
+        && request.resource.data.uid == request.auth.uid && code.matches('[0-9]{6}');
+      allow delete: if isAdmin();
+    }
+
+    match /grades/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /subjects/{id} { allow read: if true; allow write: if isAdmin(); }
+
+    match /questions/{id} {
+      allow read: if isAdmin()
+        || (role('teacher') && resource.data.teacherId == request.auth.uid)
+        || (role('student') && resource.data.gradeId == me().gradeId);
+      allow create: if teaches(request.resource.data.subjectId) && request.resource.data.teacherId == request.auth.uid;
+      allow update: if teaches(request.resource.data.subjectId) && resource.data.teacherId == request.auth.uid && request.resource.data.teacherId == request.auth.uid;
+      allow delete: if role('teacher') && resource.data.teacherId == request.auth.uid;
+    }
+
+    match /exams/{id} {
+      allow read: if meOk();
+      allow create: if teaches(request.resource.data.subjectId) && request.resource.data.teacherId == request.auth.uid;
+      allow update, delete: if role('teacher') && resource.data.teacherId == request.auth.uid;
+    }
+
+    match /attempts/{id} {
+      allow read: if isAdmin()
+        || (role('student') && resource.data.studentId == request.auth.uid)
+        || (role('teacher') && resource.data.teacherId == request.auth.uid)
+        || (role('parent') && resource.data.studentId in me().childIds);
+      allow create: if role('student') && request.resource.data.studentId == request.auth.uid
+        && request.resource.data.status == 'inprogress'
+        && examOf(request.resource.data.examId).gradeId == me().gradeId
+        && request.resource.data.teacherId == examOf(request.resource.data.examId).teacherId
+        && request.time.toMillis() >= examOf(request.resource.data.examId).start
+        && request.time.toMillis() <= examOf(request.resource.data.examId).end;
+      allow update: if (role('student') && resource.data.studentId == request.auth.uid
+          && resource.data.status == 'inprogress'
+          && request.resource.data.studentId == resource.data.studentId
+          && request.resource.data.examId == resource.data.examId
+          && request.resource.data.teacherId == resource.data.teacherId
+          && request.resource.data.startedAt == resource.data.startedAt
+          && request.time.toMillis() <= resource.data.startedAt + examOf(resource.data.examId).duration * 60000 + 120000)
+        || (role('teacher') && resource.data.teacherId == request.auth.uid
+          && resource.data.status == 'submitted'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['scores', 'total', 'max', 'status', 'manual', 'essayDone']));
+      allow delete: if isAdmin() || (role('teacher') && resource.data.teacherId == request.auth.uid);
+    }
+
+    match /lessons/{id} {
+      allow read: if meOk();
+      allow create: if teaches(request.resource.data.subjectId) && request.resource.data.teacherId == request.auth.uid;
+      allow update, delete: if role('teacher') && resource.data.teacherId == request.auth.uid;
+    }
+    match /cards/{id} {
+      allow read: if meOk();
+      allow create: if teaches(request.resource.data.subjectId) && request.resource.data.teacherId == request.auth.uid;
+      allow update, delete: if role('teacher') && resource.data.teacherId == request.auth.uid;
+    }
+
+    match /cardProg/{id} {
+      allow read: if role('student') && resource.data.studentId == request.auth.uid;
+      allow create, update: if role('student') && request.resource.data.studentId == request.auth.uid && id.matches(request.auth.uid + '_.*');
+      allow delete: if role('student') && resource.data.studentId == request.auth.uid;
+    }
+
+    match /practice/{id} {
+      allow read: if isAdmin() || (role('student') && resource.data.studentId == request.auth.uid)
+        || (role('parent') && resource.data.studentId in me().childIds);
+      allow create: if role('student') && request.resource.data.studentId == request.auth.uid;
+    }
+
+    match /notifs/{id} {
+      allow read, delete: if meOk() && resource.data.userId == request.auth.uid;
+      allow update: if meOk() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create: if meOk() && request.resource.data.userId is string
+        && request.resource.data.keys().hasOnly(['id', 'userId', 'text', 'ts', 'read'])
+        && request.resource.data.text.size() < 300;
+    }
+  }
+}
